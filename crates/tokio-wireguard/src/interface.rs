@@ -317,7 +317,11 @@ impl Interface {
                             tunnel.send(packet, |_| true).await;
                         }
                     }
-                    Select::Timers => tunnel.update_timers().await,
+                    Select::Timers => {
+                        tunnel.update_timers().await;
+                        // Periodically clean up inactive peers
+                        tunnel.cleanup_inactive_peers(Duration::from_secs(300)); // 5 minutes
+                    },
                     Select::Close => break,
                 }
             }

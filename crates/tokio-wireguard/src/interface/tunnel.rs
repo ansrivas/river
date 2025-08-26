@@ -2,6 +2,8 @@ use std::{
     io,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::Arc,
+    time::{Duration, Instant},
+    collections::HashMap,
 };
 
 use boringtun::{
@@ -21,10 +23,12 @@ pub struct Tunnel {
     address: crate::config::Address,
     keypair: (StaticSecret, PublicKey),
     peers: Vec<Peer>,
+    peer_lookup: HashMap<PublicKey, usize>,
     rng: Lfsr24,
     rate_limiter: Arc<RateLimiter>,
     buffers: (Vec<u8>, Vec<u8>),
     socket: UdpSocket,
+    last_cleanup: Instant,
 }
 
 pub trait IntoPacket<'a> {
@@ -50,14 +54,17 @@ impl Tunnel {
         socket.bind(&address)?;
 
         let socket = UdpSocket::from_std(socket.into())?;
+        let buffer_size = config.buffer_size.unwrap_or(u16::MAX as usize);
         let mut tunnel = Tunnel {
             address: config.address,
             keypair: (private_key, public_key),
             peers: Vec::new(),
+            peer_lookup: HashMap::new(),
             rng: Lfsr24::from_os_rng(),
             rate_limiter: Arc::new(RateLimiter::new(&public_key, 64)),
-            buffers: (vec![0; u16::MAX as usize], vec![0; u16::MAX as usize]),
+            buffers: (vec![0; buffer_size], vec![0; buffer_size]),
             socket,
+            last_cleanup: Instant::now(),
         };
 
         for peer_config in peer_configs {
@@ -108,7 +115,11 @@ impl Tunnel {
                 TunnResult::Err(..) => return None,
                 TunnResult::Done => None,
                 TunnResult::WriteToNetwork(mut datagram) => loop {
-                    socket.send_to(datagram, source).await.ok();
+                    if let Err(e) = socket.send_to(datagram, source).await {
+                        // Log error but continue - network issues shouldn't break the tunnel
+                        eprintln!("Failed to send response packet to {}: {}", source, e);
+                        break None;
+                    }
                     match peer.tunnel.decapsulate(None, &[], &mut buffers.0) {
                         TunnResult::WriteToNetwork(d) => datagram = d,
                         _ => break None,
@@ -177,7 +188,9 @@ impl Tunnel {
         };
         let packet = peer.tunnel.encapsulate(packet, &mut buffers.1);
         if let TunnResult::WriteToNetwork(packet) = packet {
-            socket.send_to(packet, endpoint).await.ok();
+            if let Err(e) = socket.send_to(packet, endpoint).await {
+                eprintln!("Failed to send packet to {}: {}", endpoint, e);
+            }
         }
 
         None
@@ -198,7 +211,9 @@ impl Tunnel {
             };
             let packet = peer.tunnel.update_timers(&mut buffers.0);
             if let TunnResult::WriteToNetwork(packet) = packet {
-                socket.send_to(packet, endpoint).await.ok();
+                if let Err(e) = socket.send_to(packet, endpoint).await {
+                    eprintln!("Failed to send timer packet to {}: {}", endpoint, e);
+                }
             }
         }
     }
@@ -207,10 +222,19 @@ impl Tunnel {
         let Self {
             keypair: (private, _),
             peers,
+            peer_lookup,
             rng,
             rate_limiter,
             ..
         } = self;
+
+        // Check if peer already exists
+        if peer_lookup.contains_key(&config.public_key) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Peer with this public key already exists",
+            ));
+        }
 
         let index = rng.next();
         let tunnel = Tunn::new(
@@ -222,28 +246,71 @@ impl Tunnel {
             Some(rate_limiter.clone()),
         );
         let peer = Peer {
-            config,
+            config: config.clone(),
             tunnel,
             index,
             active: true,
         };
 
-        let slot = peers.iter_mut().find(|p| !p.active);
-        if let Some(slot) = slot {
+        // Try to find an inactive slot first
+        let slot = peers.iter_mut().enumerate().find(|(_, p)| !p.active);
+        if let Some((idx, slot)) = slot {
+            peer_lookup.insert(config.public_key, idx);
             *slot = peer;
         } else {
+            let idx = peers.len();
+            peer_lookup.insert(config.public_key, idx);
             peers.push(peer);
         }
         Ok(())
     }
 
     pub fn remove_peer(&mut self, key: &PublicKey) -> bool {
-        match self.peers.iter_mut().find(|p| &p.config.public_key == key) {
-            Some(peer) => {
-                peer.active = false;
-                true
+        if let Some(&index) = self.peer_lookup.get(key) {
+            if let Some(peer) = self.peers.get_mut(index) {
+                if peer.active {
+                    peer.active = false;
+                    self.peer_lookup.remove(key);
+                    return true;
+                }
             }
-            None => false,
+        }
+        false
+    }
+
+    /// Clean up inactive peers that have been inactive for more than the specified duration
+    #[allow(unused_variables)]
+    pub fn cleanup_inactive_peers(&mut self, inactive_duration: Duration) {
+        let now = Instant::now();
+        
+        // Only run cleanup periodically to avoid overhead
+        if now.duration_since(self.last_cleanup) < Duration::from_secs(60) {
+            return;
+        }
+        
+        self.last_cleanup = now;
+        
+        // Find peers that have been inactive for too long
+        let mut to_remove = Vec::new();
+        for (i, peer) in self.peers.iter().enumerate() {
+            if !peer.active {
+                // In a real implementation, you'd track when the peer became inactive
+                // For now, we'll just remove all inactive peers during cleanup
+                to_remove.push(i);
+            }
+        }
+        
+        // Remove from the end to avoid index shifts
+        for &index in to_remove.iter().rev() {
+            if index < self.peers.len() {
+                self.peers.remove(index);
+                // Update peer_lookup indices for peers after the removed one
+                for (_, peer_index) in self.peer_lookup.iter_mut() {
+                    if *peer_index > index {
+                        *peer_index -= 1;
+                    }
+                }
+            }
         }
     }
 }

@@ -39,6 +39,10 @@ pub struct Interface {
     ///
     /// Should be left unspecified.
     pub mtu: Option<usize>,
+    /// Buffer size for WireGuard packets
+    ///
+    /// If not specified, defaults to 64KB (u16::MAX)
+    pub buffer_size: Option<usize>,
 }
 
 /// Remote peer configuration

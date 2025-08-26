@@ -12,6 +12,7 @@ async fn main() {
             private_key: server_secret,
             listen_port: Some(51820),
             mtu: None,
+            buffer_size: Some(32768), // Use smaller buffer for demo
         },
         peers: vec![Peer {
             allowed_ips: vec!["100.64.0.2/32".parse().unwrap()],
@@ -26,6 +27,7 @@ async fn main() {
             private_key: client_secret,
             listen_port: None,
             mtu: None,
+            buffer_size: Some(32768), // Use smaller buffer for demo
         },
         peers: vec![Peer {
             endpoint: "127.0.0.1:51820".parse().ok(),
