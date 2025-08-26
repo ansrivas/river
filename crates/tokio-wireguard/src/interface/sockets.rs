@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use parking_lot::{ArcMutexGuard, Mutex, RawMutex};
+use parking_lot::{ArcMutexGuard, RawMutex};
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
     socket::{tcp, udp, Socket},
@@ -61,16 +61,24 @@ impl<T> SocketsInner<T> {
     }
 
     fn register(&mut self, socket: crate::Shared<T>) {
-        let slot = self.sockets.iter_mut().enumerate().find_map(|(i, s)| {
-            match Arc::get_mut(s).map(Mutex::get_mut) {
-                Some(..) => None,
-                None => Some(i),
+        // First, try to find an empty slot (where the Arc has only one reference)
+        let empty_slot = self.sockets.iter_mut().enumerate().find_map(|(i, s)| {
+            // Check if this slot is no longer referenced elsewhere
+            if Arc::strong_count(s) == 1 {
+                // Additional check: ensure the socket is actually closed/finished
+                if let Some(mutex) = Arc::get_mut(s) {
+                    if mutex.get_mut().is_none() {
+                        return Some(i);
+                    }
+                }
             }
+            None
         });
 
-        if let Some(slot) = slot.and_then(|s| self.sockets.get_mut(s)) {
+        if let Some(slot) = empty_slot.and_then(|s| self.sockets.get_mut(s)) {
             *slot = socket;
         } else {
+            // No empty slot found, add new socket
             self.sockets.push(socket);
         }
     }
@@ -104,10 +112,22 @@ impl SocketsInner<tcp::Socket<'static>> {
 
         while let Some((handle, mut guard)) = guards.pop() {
             if let Socket::Tcp(socket) = set.remove(handle) {
-                if let (tcp::State::Closed, None) = (socket.state(), socket.local_endpoint()) {
-                    continue;
+                // Check if socket is completely closed and can be cleaned up
+                match (socket.state(), socket.local_endpoint()) {
+                    (tcp::State::Closed, None) => {
+                        // Socket is fully closed, don't put it back
+                        continue;
+                    }
+                    (tcp::State::CloseWait | tcp::State::Closing | tcp::State::LastAck, _) => {
+                        // Socket is in a closing state, but we should keep it temporarily
+                        // to allow proper cleanup
+                        guard.replace(socket);
+                    }
+                    _ => {
+                        // Socket is still active, put it back
+                        guard.replace(socket);
+                    }
                 }
-                guard.replace(socket);
             }
         }
     }

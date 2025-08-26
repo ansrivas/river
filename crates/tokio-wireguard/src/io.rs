@@ -124,15 +124,19 @@ impl<E: Evented> IO<E> {
     where
         F: FnOnce(&mut E) -> Poll<Result<R>>,
     {
+        if self.interface.is_closed() {
+            return Poll::Ready(Err(Interface::error()));
+        }
+
         let result = self.with(|e| {
             let poll = f(e);
             if poll.is_pending() {
                 if interest.is_readable() {
                     self.wake.read.register(cx.waker());
-                    e.register_read_waker(&self.wakers.read)
+                    e.register_read_waker(&self.wakers.read);
                 } else if interest.is_writable() {
-                    self.wake.read.register(cx.waker());
-                    e.register_write_waker(&self.wakers.write)
+                    self.wake.write.register(cx.waker());
+                    e.register_write_waker(&self.wakers.write);
                 }
             }
             poll

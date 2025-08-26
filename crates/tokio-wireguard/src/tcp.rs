@@ -1,8 +1,7 @@
 use std::{
     any::type_name,
     fmt,
-    future::{Future, poll_fn},
-    iter,
+    future::poll_fn,
     mem::replace,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     pin::Pin,
@@ -309,7 +308,10 @@ impl TcpListener {
                 Error::new(ErrorKind::AddrNotAvailable, "not a suitable bind address")
             })?;
 
-        let backlog: Result<Box<[TcpStream]>> = iter::repeat_with(|| {
+        let backlog_size = interface.options().tcp.backlog;
+        let mut backlog = Vec::with_capacity(backlog_size);
+        
+        for _ in 0..backlog_size {
             let stream = TcpStream {
                 socket: IO::new(
                     interface.clone(),
@@ -317,17 +319,16 @@ impl TcpListener {
                     None,
                 ),
             };
-            interface
-                .register_tcp(Arc::clone(&stream.socket))
-                .map(|()| stream)
-        })
-        .take(interface.options().tcp.backlog)
-        .collect();
+            
+            // Register the socket with the interface
+            interface.register_tcp(Arc::clone(&stream.socket))?;
+            backlog.push(stream);
+        }
 
         Ok(Self {
             interface,
             allocation,
-            backlog: backlog?,
+            backlog: backlog.into_boxed_slice(),
         })
     }
 
@@ -336,78 +337,60 @@ impl TcpListener {
         interface: &Interface,
         allocation: Allocation,
     ) -> Poll<Result<(Socket<'static>, SocketAddr)>> {
-        socket.state();
-        if socket.may_send() {
-            let next = Self::socket(interface, allocation);
-            let socket = replace(socket, next);
+        use smoltcp::socket::tcp::State;
+        
+        // Check if the socket has an established connection ready to be accepted
+        match socket.state() {
+            State::Established => {
+                // Socket has an established connection, accept it
+                let next = Self::socket(interface, allocation);
+                let accepted_socket = replace(socket, next);
 
-            let endpoint = match socket.remote_endpoint() {
-                Some(endpoint) => endpoint,
-                None => return Poll::Pending,
-            };
-            let address: IpAddr = endpoint.addr.into();
-            let port = endpoint.port;
+                let endpoint = match accepted_socket.remote_endpoint() {
+                    Some(endpoint) => endpoint,
+                    None => return Poll::Pending,
+                };
+                let address: IpAddr = endpoint.addr.into();
+                let port = endpoint.port;
 
-            Poll::Ready(Ok((socket, SocketAddr::new(address, port))))
-        } else {
-            Poll::Pending
+                Poll::Ready(Ok((accepted_socket, SocketAddr::new(address, port))))
+            }
+            State::Listen => {
+                // Socket is listening but no connection is ready yet
+                Poll::Pending
+            }
+            _ => {
+                // Socket is in an unexpected state for accepting connections
+                Poll::Pending
+            }
         }
     }
 
     /// [`tokio::net::TcpListener::accept`]
     pub async fn accept(&self) -> Result<(TcpStream, SocketAddr)> {
-        let mut waiters: Box<[_]> = self
-            .backlog
-            .iter()
-            .map(|s| {
-                s.socket.io(Interest::WRITABLE, |s| {
-                    Self::accept_io(s, &self.interface, self.allocation)
-                })
-            })
-            .collect();
-
-        let (socket, addr) = poll_fn(|cx| {
-            // Safety: The waiters are never used unpinned
-            waiters
-                .iter_mut()
-                .map(|w| unsafe { Pin::new_unchecked(w) }.poll(cx))
-                .find(Poll::is_ready)
-                .unwrap_or(Poll::Pending)
-        })
-        .await?;
-
-        let stream = TcpStream {
-            socket: IO::new(self.interface.clone(), socket, None),
-        };
-        self.interface.register_tcp(Arc::clone(&stream.socket))?;
-
-        Ok((stream, addr))
+        poll_fn(|cx| self.poll_accept(cx)).await
     }
 
     /// [`tokio::net::TcpListener::poll_accept`]
     pub fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<Result<(TcpStream, SocketAddr)>> {
-        let socket = self
-            .backlog
-            .iter()
-            .map(|s| {
-                s.socket.poll_io(Interest::WRITABLE, cx, |s| {
-                    Self::accept_io(s, &self.interface, self.allocation)
-                })
-            })
-            .find(Poll::is_ready)
-            .unwrap_or(Poll::Pending)?;
-
-        match socket {
-            Poll::Ready((socket, addr)) => {
-                let stream = TcpStream {
-                    socket: IO::new(self.interface.clone(), socket, None),
-                };
-                self.interface.register_tcp(Arc::clone(&stream.socket))?;
-
-                Poll::Ready(Ok((stream, addr)))
+        for socket_stream in &self.backlog {
+            match socket_stream.socket.poll_io(Interest::READABLE, cx, |s| {
+                Self::accept_io(s, &self.interface, self.allocation)
+            }) {
+                Poll::Ready(Ok((socket, addr))) => {
+                    let stream = TcpStream {
+                        socket: IO::new(self.interface.clone(), socket, None),
+                    };
+                    if let Err(e) = self.interface.register_tcp(Arc::clone(&stream.socket)) {
+                        return Poll::Ready(Err(e));
+                    }
+                    return Poll::Ready(Ok((stream, addr)));
+                }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => continue,
             }
-            Poll::Pending => Poll::Pending,
         }
+        Poll::Pending
     }
 
     /// [`tokio::net::TcpListener::local_addr`]
