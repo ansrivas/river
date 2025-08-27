@@ -60,14 +60,17 @@ impl TcpStream {
                 continue;
             };
 
-            let socket = IO::new(
-                interface.clone(),
-                Socket::new(
-                    SocketBuffer::new(vec![0; interface.options().tcp.recv_buffer_size]),
-                    SocketBuffer::new(vec![0; interface.options().tcp.send_buffer_size]),
-                ),
-                Some(allocation),
+            // Create socket with optimized buffer sizes
+            let mut tcp_socket = Socket::new(
+                SocketBuffer::new(vec![0; interface.options().tcp.recv_buffer_size]),
+                SocketBuffer::new(vec![0; interface.options().tcp.send_buffer_size]),
             );
+
+            // Apply TCP optimizations
+            tcp_socket.set_nagle_enabled(!interface.options().tcp.nodelay);
+            tcp_socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30))); // Enable keepalive
+
+            let socket = IO::new(interface.clone(), tcp_socket, Some(allocation));
 
             if socket
                 .interface()
@@ -310,7 +313,7 @@ impl TcpListener {
 
         let backlog_size = interface.options().tcp.backlog;
         let mut backlog = Vec::with_capacity(backlog_size);
-        
+
         for _ in 0..backlog_size {
             let stream = TcpStream {
                 socket: IO::new(
@@ -319,7 +322,7 @@ impl TcpListener {
                     None,
                 ),
             };
-            
+
             // Register the socket with the interface
             interface.register_tcp(Arc::clone(&stream.socket))?;
             backlog.push(stream);
@@ -338,7 +341,7 @@ impl TcpListener {
         allocation: Allocation,
     ) -> Poll<Result<(Socket<'static>, SocketAddr)>> {
         use smoltcp::socket::tcp::State;
-        
+
         // Check if the socket has an established connection ready to be accepted
         match socket.state() {
             State::Established => {

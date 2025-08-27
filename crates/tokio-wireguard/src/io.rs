@@ -12,7 +12,7 @@ use tokio::{
     sync::Notify,
 };
 
-use crate::{interface::Allocation, Interface, Shared};
+use crate::{Interface, Shared, interface::Allocation};
 
 pub struct IO<E: Evented> {
     interface: Interface,

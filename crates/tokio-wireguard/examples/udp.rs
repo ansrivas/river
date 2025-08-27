@@ -1,5 +1,5 @@
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio_wireguard::{config::*, x25519, UdpSocket};
+use tokio_wireguard::{UdpSocket, config::*, x25519};
 
 #[tokio::main]
 async fn main() {

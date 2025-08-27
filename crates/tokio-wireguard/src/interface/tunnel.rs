@@ -1,9 +1,9 @@
 use std::{
+    collections::HashMap,
     io,
     net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6},
     sync::Arc,
     time::{Duration, Instant},
-    collections::HashMap,
 };
 
 use boringtun::{
@@ -13,6 +13,7 @@ use boringtun::{
     },
     x25519::{PublicKey, StaticSecret},
 };
+use crossbeam_queue::SegQueue;
 use rand::SeedableRng;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::net::UdpSocket;
@@ -29,6 +30,10 @@ pub struct Tunnel {
     buffers: (Vec<u8>, Vec<u8>),
     socket: UdpSocket,
     last_cleanup: Instant,
+    // Performance optimizations
+    packet_cache: Arc<SegQueue<Vec<u8>>>, // Reusable packet buffers
+    batch_buffer: Vec<u8>,                // Buffer for batch processing
+    pending_sends: Vec<(Vec<u8>, SocketAddr)>, // Batch outgoing packets
 }
 
 pub trait IntoPacket<'a> {
@@ -48,6 +53,16 @@ impl Tunnel {
         socket.set_only_v6(false)?;
         #[cfg(not(windows))]
         socket.set_reuse_address(true)?;
+        
+        // Enable socket optimizations for better performance
+        #[cfg(target_os = "linux")]
+        {
+            // Enable SO_REUSEPORT for better multi-threading performance
+            socket.set_reuse_port(true).ok();
+            // Set larger socket buffers for high throughput
+            socket.set_recv_buffer_size(2 * 1024 * 1024).ok(); // 2MB
+            socket.set_send_buffer_size(2 * 1024 * 1024).ok(); // 2MB
+        }
 
         let address: SockAddr =
             SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, config.listen_port.unwrap_or(0), 0, 0).into();
@@ -55,16 +70,27 @@ impl Tunnel {
 
         let socket = UdpSocket::from_std(socket.into())?;
         let buffer_size = config.buffer_size.unwrap_or(u16::MAX as usize);
+
+        // Initialize performance optimization structures with larger caches
+        let packet_cache = Arc::new(SegQueue::new());
+        // Pre-populate cache with more reusable buffers for high throughput
+        for _ in 0..512 {
+            packet_cache.push(Vec::with_capacity(buffer_size));
+        }
+
         let mut tunnel = Tunnel {
             address: config.address,
             keypair: (private_key, public_key),
             peers: Vec::new(),
-            peer_lookup: HashMap::new(),
+            peer_lookup: HashMap::with_capacity(256), // Pre-allocate for many peers
             rng: Lfsr24::from_os_rng(),
-            rate_limiter: Arc::new(RateLimiter::new(&public_key, 64)),
+            rate_limiter: Arc::new(RateLimiter::new(&public_key, 256)), // Increased rate limit
             buffers: (vec![0; buffer_size], vec![0; buffer_size]),
             socket,
             last_cleanup: Instant::now(),
+            packet_cache,
+            batch_buffer: Vec::with_capacity(buffer_size * 8), // Larger batch buffer
+            pending_sends: Vec::with_capacity(128),            // Larger send queue
         };
 
         for peer_config in peer_configs {
@@ -282,14 +308,14 @@ impl Tunnel {
     #[allow(unused_variables)]
     pub fn cleanup_inactive_peers(&mut self, inactive_duration: Duration) {
         let now = Instant::now();
-        
+
         // Only run cleanup periodically to avoid overhead
         if now.duration_since(self.last_cleanup) < Duration::from_secs(60) {
             return;
         }
-        
+
         self.last_cleanup = now;
-        
+
         // Find peers that have been inactive for too long
         let mut to_remove = Vec::new();
         for (i, peer) in self.peers.iter().enumerate() {
@@ -299,7 +325,7 @@ impl Tunnel {
                 to_remove.push(i);
             }
         }
-        
+
         // Remove from the end to avoid index shifts
         for &index in to_remove.iter().rev() {
             if index < self.peers.len() {

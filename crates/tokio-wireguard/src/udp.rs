@@ -11,7 +11,7 @@ use smoltcp::{
 };
 use tokio::{
     io::{Error, ErrorKind, Interest, ReadBuf, Ready, Result},
-    net::{lookup_host, ToSocketAddrs},
+    net::{ToSocketAddrs, lookup_host},
 };
 
 use crate::{

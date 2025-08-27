@@ -153,7 +153,7 @@ impl FromStr for Address {
         for net in nets {
             match net {
                 Ok(net) if net.addr().is_multicast() => {
-                    return Err(AddressFromStrErr::Multicast(net))
+                    return Err(AddressFromStrErr::Multicast(net));
                 }
                 Ok(IpNet::V4(net)) => {
                     if v4.replace(net).is_some() {

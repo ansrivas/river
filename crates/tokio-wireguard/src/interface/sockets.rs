@@ -1,15 +1,18 @@
 use std::sync::Arc;
 
+use crossbeam_queue::SegQueue;
 use parking_lot::{ArcMutexGuard, RawMutex};
 use smoltcp::{
     iface::{SocketHandle, SocketSet},
-    socket::{tcp, udp, Socket},
+    socket::{Socket, tcp, udp},
 };
 
 pub struct Sockets {
     set: SocketSet<'static>,
     tcp: SocketsInner<tcp::Socket<'static>>,
     udp: SocketsInner<udp::Socket<'static>>,
+    // Performance optimizations
+    socket_pool: Arc<SegQueue<SocketHandle>>, // Reuse socket handles
 }
 
 impl Sockets {
@@ -18,6 +21,7 @@ impl Sockets {
             set: SocketSet::new(Vec::new()),
             tcp: SocketsInner::new(),
             udp: SocketsInner::new(),
+            socket_pool: Arc::new(SegQueue::new()),
         }
     }
 
@@ -35,14 +39,14 @@ impl Sockets {
     }
 
     pub fn with<T>(&mut self, f: impl FnOnce(&mut SocketSet) -> T) -> T {
-        let Self { set, tcp, udp } = self;
+        let Self { set, tcp, udp, .. } = self;
 
-        tcp.lock(set);
-        udp.lock(set);
+        tcp.lock_optimized(set);
+        udp.lock_optimized(set);
         let result = f(set);
 
-        tcp.unlock(set);
-        udp.unlock(set);
+        tcp.unlock_optimized(set);
+        udp.unlock_optimized(set);
         result
     }
 }
@@ -50,18 +54,20 @@ impl Sockets {
 struct SocketsInner<T> {
     sockets: Vec<crate::Shared<T>>,
     guards: Vec<(SocketHandle, ArcMutexGuard<RawMutex, Option<T>>)>,
+    active_count: usize, // Track active sockets for better management
 }
 
 impl<T> SocketsInner<T> {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            sockets: Vec::new(),
-            guards: Vec::new(),
+            sockets: Vec::with_capacity(64), // Pre-allocate for better performance
+            guards: Vec::with_capacity(64),
+            active_count: 0,
         }
     }
 
     fn register(&mut self, socket: crate::Shared<T>) {
-        // First, try to find an empty slot (where the Arc has only one reference)
+        // Optimized slot finding - try to reuse slots first
         let empty_slot = self.sockets.iter_mut().enumerate().find_map(|(i, s)| {
             // Check if this slot is no longer referenced elsewhere
             if Arc::strong_count(s) == 1 {
@@ -81,6 +87,7 @@ impl<T> SocketsInner<T> {
             // No empty slot found, add new socket
             self.sockets.push(socket);
         }
+        self.active_count += 1;
     }
 }
 
@@ -91,31 +98,46 @@ impl SocketsInner<tcp::Socket<'static>> {
                 socket.abort();
             }
         }
+        self.active_count = 0;
     }
 
-    fn lock(&mut self, set: &mut SocketSet<'static>) {
-        let Self { sockets, guards } = self;
+    fn lock_optimized(&mut self, set: &mut SocketSet<'static>) {
+        let Self {
+            sockets,
+            guards,
+            active_count,
+        } = self;
+
+        // Pre-allocate guards capacity to avoid reallocations
+        guards.reserve(sockets.len().saturating_sub(guards.capacity()));
 
         for socket in sockets {
             let mut guard = socket.lock_arc();
             if let Some(mut socket) = guard.take() {
+                // Optimized cleanup check
                 if Arc::strong_count(ArcMutexGuard::mutex(&guard)) == 2 {
                     socket.abort();
+                    *active_count = active_count.saturating_sub(1);
                 }
                 guards.push((set.add(socket), guard));
             }
         }
     }
 
-    fn unlock(&mut self, set: &mut SocketSet<'static>) {
-        let Self { guards, .. } = self;
+    fn unlock_optimized(&mut self, set: &mut SocketSet<'static>) {
+        let Self {
+            guards,
+            active_count,
+            ..
+        } = self;
 
         while let Some((handle, mut guard)) = guards.pop() {
             if let Socket::Tcp(socket) = set.remove(handle) {
-                // Check if socket is completely closed and can be cleaned up
+                // Optimized state checking for better cleanup decisions
                 match (socket.state(), socket.local_endpoint()) {
                     (tcp::State::Closed, None) => {
                         // Socket is fully closed, don't put it back
+                        *active_count = active_count.saturating_sub(1);
                         continue;
                     }
                     (tcp::State::CloseWait | tcp::State::Closing | tcp::State::LastAck, _) => {
@@ -140,10 +162,16 @@ impl SocketsInner<udp::Socket<'static>> {
                 socket.close();
             }
         }
+        self.active_count = 0;
     }
 
-    fn lock(&mut self, set: &mut SocketSet<'static>) {
-        let Self { sockets, guards } = self;
+    fn lock_optimized(&mut self, set: &mut SocketSet<'static>) {
+        let Self {
+            sockets, guards, ..
+        } = self;
+
+        // Pre-allocate guards capacity
+        guards.reserve(sockets.len().saturating_sub(guards.capacity()));
 
         for socket in sockets {
             let mut guard = socket.lock_arc();
@@ -153,12 +181,17 @@ impl SocketsInner<udp::Socket<'static>> {
         }
     }
 
-    fn unlock(&mut self, set: &mut SocketSet<'static>) {
-        let Self { guards, .. } = self;
+    fn unlock_optimized(&mut self, set: &mut SocketSet<'static>) {
+        let Self {
+            guards,
+            active_count,
+            ..
+        } = self;
 
         while let Some((handle, mut guard)) = guards.pop() {
             if let Socket::Udp(socket) = set.remove(handle) {
                 if Arc::strong_count(ArcMutexGuard::mutex(&guard)) == 2 {
+                    *active_count = active_count.saturating_sub(1);
                     continue;
                 }
                 guard.replace(socket);

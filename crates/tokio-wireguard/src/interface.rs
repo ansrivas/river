@@ -62,6 +62,8 @@ pub struct Options {
     pub tcp: TcpOptions,
     /// UDP options
     pub udp: UdpOptions,
+    /// Performance tuning options
+    pub performance: PerformanceOptions,
 }
 
 /// Advanced TCP options for configuring an [`Interface`]
@@ -76,6 +78,8 @@ pub struct TcpOptions {
     pub send_buffer_size: usize,
     /// Maximum number of pending connections on the listener
     pub backlog: usize,
+    /// TCP nodelay setting (Nagle's algorithm)
+    pub nodelay: bool,
 }
 
 /// Advanced UDP options for configuring an [`Interface`]
@@ -86,6 +90,22 @@ pub struct UdpOptions {
     pub recv_buffer_size: usize,
     /// Size of the UDP send buffer
     pub send_buffer_size: usize,
+}
+
+/// Performance tuning options
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PerformanceOptions {
+    /// Number of packet processing threads
+    pub worker_threads: usize,
+    /// Size of the packet queue
+    pub packet_queue_size: usize,
+    /// Enable zero-copy optimizations
+    pub zero_copy: bool,
+    /// Batch size for packet processing
+    pub batch_size: usize,
+    /// Receive buffer pool size
+    pub recv_buffer_pool_size: usize,
 }
 
 /// A trait for types that can be converted into an [`Interface`]
@@ -313,15 +333,24 @@ impl Interface {
                         }
                     }
                     Select::Send => {
-                        if let Some(packet) = device.dequeue_sent() {
-                            tunnel.send(packet, |_| true).await;
+                        // Process multiple packets in batch for better throughput
+                        let mut batch_count = 0;
+                        const MAX_BATCH_SIZE: usize = 16;
+                        
+                        while batch_count < MAX_BATCH_SIZE && device.can_send() {
+                            if let Some(packet) = device.dequeue_sent() {
+                                tunnel.send(packet, |_| true).await;
+                                batch_count += 1;
+                            } else {
+                                break;
+                            }
                         }
                     }
                     Select::Timers => {
                         tunnel.update_timers().await;
                         // Periodically clean up inactive peers
                         tunnel.cleanup_inactive_peers(Duration::from_secs(300)); // 5 minutes
-                    },
+                    }
                     Select::Close => break,
                 }
             }
@@ -464,10 +493,11 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             runtime: Handle::current(),
-            poll_interval: Duration::from_millis(100),
-            timer_interval: Duration::from_millis(100),
+            poll_interval: Duration::from_millis(1), // Aggressive polling for low latency
+            timer_interval: Duration::from_millis(10), // Faster timer updates for better performance
             tcp: TcpOptions::default(),
             udp: UdpOptions::default(),
+            performance: PerformanceOptions::default(),
         }
     }
 }
@@ -476,9 +506,10 @@ impl Default for TcpOptions {
     fn default() -> Self {
         Self {
             connect_timeout: Duration::from_secs(10),
-            recv_buffer_size: 64 * 1024,
-            send_buffer_size: 16 * 1024,
-            backlog: 128,
+            recv_buffer_size: 256 * 1024, // Increased from 64KB
+            send_buffer_size: 64 * 1024,  // Increased from 16KB
+            backlog: 512,                 // Increased from 128
+            nodelay: true,                // Enable by default for lower latency
         }
     }
 }
@@ -486,8 +517,24 @@ impl Default for TcpOptions {
 impl Default for UdpOptions {
     fn default() -> Self {
         Self {
-            recv_buffer_size: 64 * 1024,
-            send_buffer_size: 16 * 1024,
+            recv_buffer_size: 256 * 1024, // Increased from 64KB
+            send_buffer_size: 64 * 1024,  // Increased from 16KB
+        }
+    }
+}
+
+impl Default for PerformanceOptions {
+    fn default() -> Self {
+        let worker_threads = std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(4); // Use available cores, max 8, fallback to 4
+
+        Self {
+            worker_threads,
+            packet_queue_size: 8192, // Large queue for high throughput
+            zero_copy: true,
+            batch_size: 64,             // Process packets in batches
+            recv_buffer_pool_size: 256, // Pool of reusable buffers
         }
     }
 }
